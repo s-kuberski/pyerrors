@@ -1,7 +1,9 @@
 import hashlib
 import pickle
 import warnings
+from collections.abc import Mapping
 from itertools import groupby
+from numbers import Integral
 from typing import ClassVar
 
 import autograd.numpy as anp  # Thinly-wrapped numpy
@@ -47,9 +49,9 @@ class Obs:
         Dictionary for N_sigma values. If an entry for a given ensemble exists
         this overwrites the standard value for that ensemble.
     rho_bin_global : int
-        Standard bin size for the autocorrelation analysis (default 1).
+        Standard block size for autocorrelation-window selection (default 1).
     rho_bin_dict : dict
-        Dictionary for autocorrelation bin sizes. If an entry for a given
+        Dictionary for autocorrelation-window block sizes. If an entry for a given
         ensemble exists this overwrites the standard value for that ensemble.
     """
     __slots__ = [
@@ -81,6 +83,7 @@ class Obs:
         'shape',
         'tag',
         'tau_exp',
+        'window',
     ]
 
     S_global = 2.0
@@ -177,6 +180,27 @@ class Obs:
 
         self.tag = None
 
+    def __setstate__(self, state):
+        """Restore pickles created before optional autocorrelation blocking existed."""
+        if isinstance(state, tuple):
+            dict_state, slot_state = state
+            if dict_state:
+                self.__dict__.update(dict_state)
+        else:
+            slot_state = state
+        for key, value in slot_state.items():
+            setattr(self, key, value)
+
+        if hasattr(self, 'e_dvalue'):
+            if not hasattr(self, 'rho_bin'):
+                self.rho_bin = dict.fromkeys(self.mc_names, 1)
+            if not hasattr(self, 'e_rho_bins'):
+                self.e_rho_bins = {}
+            if not hasattr(self, 'e_drho_bins'):
+                self.e_drho_bins = {}
+            if not hasattr(self, 'window'):
+                self.window = {}
+
     @property
     def value(self):
         return self._value
@@ -227,10 +251,17 @@ class Obs:
             number of standard deviations from zero until the tail is
             attached to the autocorrelation function (default 1).
         rho_bin : int
-            number of consecutive positive autocorrelation lags summed before
-            windowing (default 1). This coarse grains the window selection,
-            but not the Monte Carlo history or the truncated autocorrelation
-            sum. Incomplete final bins are discarded.
+            size of the non-overlapping blocks used to select the summation
+            window (default 1). The final error is evaluated from the unbinned
+            autocorrelation at the selected physical window. Incomplete final
+            blocks are discarded. Blocking is not supported together with an
+            exponential-tail analysis.
+        window : int or dict
+            fixed summation window in raw lag units. A dictionary can specify
+            different windows for individual ensembles; omitted ensembles use
+            automatic window selection. A fixed window bypasses selection by S
+            and can be combined with an exponential tail, but not with
+            an explicitly passed rho_bin > 1.
         fft : bool
             determines whether the fft algorithm is used for the computation
             of the autocorrelation function (default True)
@@ -283,12 +314,60 @@ class Obs:
         _parse_kwarg('S')
         _parse_kwarg('tau_exp')
         _parse_kwarg('N_sigma')
-        _parse_kwarg('rho_bin')
-        for e_name in e_names:
-            if isinstance(self.rho_bin[e_name], bool) or not isinstance(self.rho_bin[e_name], int):
+
+        def _validate_rho_bin(value):
+            if isinstance(value, bool) or not isinstance(value, Integral):
                 raise TypeError('rho_bin has to be an integer.')
-            if self.rho_bin[e_name] < 1:
+            if value < 1:
                 raise ValueError('rho_bin has to be larger than zero.')
+            return int(value)
+
+        if 'rho_bin' in kwargs:
+            rho_bin = _validate_rho_bin(kwargs['rho_bin'])
+            self.rho_bin = dict.fromkeys(e_names, rho_bin)
+        else:
+            self.rho_bin = {
+                e_name: _validate_rho_bin(Obs.rho_bin_dict.get(e_name, Obs.rho_bin_global))
+                for e_name in e_names
+            }
+
+        def _validate_window(value):
+            if isinstance(value, bool) or not isinstance(value, Integral):
+                raise TypeError('window has to be an integer.')
+            if value < 0:
+                raise ValueError('window has to be larger or equal to zero.')
+            return int(value)
+
+        fixed_windows = {}
+        if 'window' in kwargs:
+            window = kwargs['window']
+            if isinstance(window, Mapping):
+                fixed_windows = {
+                    e_name: _validate_window(value)
+                    for e_name, value in window.items()
+                    if e_name in self.mc_names
+                }
+            else:
+                fixed_window = _validate_window(window)
+                fixed_windows = dict.fromkeys(self.mc_names, fixed_window)
+        self.window = fixed_windows
+
+        for e_name in self.mc_names:
+            if e_name in self.window:
+                if 'rho_bin' in kwargs and self.rho_bin[e_name] > 1:
+                    raise ValueError(
+                        f'window and rho_bin > 1 cannot be used together for ensemble {e_name}. '
+                        'A fixed window already bypasses automatic window selection.'
+                    )
+                self.rho_bin[e_name] = 1
+            if self.rho_bin[e_name] > 1 and self.tau_exp[e_name] > 0:
+                # A block covariance does not determine how its correlations are
+                # distributed among raw lags. Keep blocking a window selector only.
+                raise ValueError(
+                    f'rho_bin > 1 is not supported together with tau_exp > 0 for ensemble {e_name}. '
+                    'Blocking is only used to select an automatic summation window; '
+                    'a blocked exponential tail requires an additional model for within-block correlations.'
+                )
 
         for _e, e_name in enumerate(self.mc_names):
             gapsize = _determine_gap(self, e_content, e_name)
@@ -316,11 +395,7 @@ class Obs:
             e_gamma[e_name] /= gamma_div[:w_max]
 
             bin_size = self.rho_bin[e_name]
-            if bin_size > 1:
-                n_bins = (w_max - 1) // bin_size
-                if n_bins < 1:
-                    raise ValueError(f'rho_bin={bin_size} is too large for ensemble {e_name}.')
-
+            fixed_window = self.window.get(e_name)
             if np.abs(e_gamma[e_name][0]) < 10 * np.finfo(float).tiny:  # Prevent division by zero
                 self.e_tauint[e_name] = 0.5
                 self.e_dtauint[e_name] = 0.0
@@ -328,89 +403,147 @@ class Obs:
                 self.e_ddvalue[e_name] = 0.0
                 self.e_windowsize[e_name] = 0
                 if bin_size > 1:
-                    self.e_rho_bins[e_name] = np.zeros(n_bins)
-                    self.e_drho_bins[e_name] = np.zeros(n_bins)
+                    self.e_rho_bins[e_name] = np.array([])
+                    self.e_drho_bins[e_name] = np.array([])
                 continue
 
+            if fixed_window is not None and fixed_window >= w_max:
+                raise ValueError(
+                    f'window={fixed_window} is too large for ensemble {e_name}; '
+                    f'the largest available window is {w_max - 1}.'
+                )
+            tail_search_end = w_max // 2
+            if self.tau_exp[e_name] > 0:
+                if tail_search_end <= 1:
+                    raise ValueError("Need at least 8 samples for tau_exp error analysis")
+                if fixed_window is not None and fixed_window + 1 > tail_search_end:
+                    raise ValueError(
+                        f'window={fixed_window} is too large to estimate the exponential-tail uncertainty '
+                        f'for ensemble {e_name}; window + 1 must not exceed {tail_search_end}.'
+                    )
+
             self.e_rho[e_name] = e_gamma[e_name][:w_max] / e_gamma[e_name][0]
+            self.e_n_tauint[e_name] = np.cumsum(np.concatenate(([0.5], self.e_rho[e_name][1:])))
+            # Make sure no entry of tauint is smaller than 0.5
+            self.e_n_tauint[e_name][self.e_n_tauint[e_name] <= 0.5] = 0.5 + np.finfo(np.float64).eps
+            # hep-lat/0306017 eq. (42)
+            raw_windows = np.arange(w_max)
+            self.e_n_dtauint[e_name] = self.e_n_tauint[e_name] * 2 * np.sqrt(np.abs(raw_windows + 0.5 - self.e_n_tauint[e_name]) / e_N)
+            self.e_n_dtauint[e_name][0] = 0.0
+
+            def _compute_drho(rho, drho, i, n_samples):
+                """Compute the uncertainty of rho(i + 1), eq. (A.8) of arXiv:1009.5228."""
+                rho_length = len(rho)
+                lag = i + 1
+                tmp = (rho[lag + 1:rho_length]
+                       + np.concatenate([rho[lag - 1:None if lag - (rho_length - 1) // 2 <= 0 else (2 * lag - (2 * rho_length) // 2):-1],
+                                         rho[1:max(1, rho_length - 2 * lag)]])
+                       - 2 * rho[lag] * rho[1:rho_length - lag])
+                drho[i] = np.sqrt(np.sum(tmp ** 2) / n_samples)
+
             if bin_size == 1:
                 rho = self.e_rho[e_name][1:]
                 drho = self.e_drho[e_name][1:]
+                selector_rho = self.e_rho[e_name]
+                selector_N = e_N
             else:
-                binned_lags = self.e_rho[e_name][1:1 + n_bins * bin_size]
-                self.e_rho_bins[e_name] = binned_lags.reshape(n_bins, bin_size).sum(axis=1)
-                # Uncertainties are computed only for bins used by the window analysis.
-                self.e_drho_bins[e_name] = np.full(n_bins, np.nan)
-                rho = self.e_rho_bins[e_name]
-                drho = self.e_drho_bins[e_name]
+                # Block the linearized fluctuation history, not its autocorrelation
+                # function. This retains the measurement support of sparse inputs and
+                # turns the window selection into an ordinary Gamma-method analysis.
+                blocked_deltas = []
+                blocked_support = []
+                for r_name in e_content[e_name]:
+                    expanded = _expand_deltas(self.deltas[r_name], self.idl[r_name], self.shape[r_name], gapsize)
+                    support = _expand_deltas(np.ones(self.shape[r_name]), self.idl[r_name], self.shape[r_name], gapsize)
+                    n_blocks = len(expanded) // bin_size
+                    if n_blocks:
+                        block_sums = expanded[:n_blocks * bin_size].reshape(n_blocks, bin_size).sum(axis=1)
+                        block_mask = support[:n_blocks * bin_size].reshape(n_blocks, bin_size).any(axis=1)
+                        block_sums[block_mask] -= np.mean(block_sums[block_mask])
+                        blocked_deltas.append(block_sums)
+                        blocked_support.append(block_mask.astype(float))
+
+                max_blocks = max((len(delta) for delta in blocked_deltas), default=0)
+                selector_w_max = max_blocks // 2
+                needs_window = self.tau_exp[e_name] > 0 or self.S[e_name] != 0
+                if selector_w_max < 2 and needs_window:
+                    raise ValueError(f'rho_bin={bin_size} is too large for ensemble {e_name}.')
+
+                if selector_w_max:
+                    selector_gamma = np.zeros(selector_w_max)
+                    selector_div = np.zeros(selector_w_max)
+                    for delta, support in zip(blocked_deltas, blocked_support, strict=True):
+                        selector_gamma += self._calc_gamma(delta, range(len(delta)), len(delta), selector_w_max, fft, 1)
+                        selector_div += self._calc_gamma(support, range(len(support)), len(support), selector_w_max, fft, 1)
+                    selector_div[selector_div < 1] = 1.0
+                    selector_gamma /= selector_div
+                    selector_gamma_zero = selector_gamma[0]
+                    if np.abs(selector_gamma_zero) < 10 * np.finfo(float).tiny:
+                        self.e_rho_bins[e_name] = np.zeros(selector_w_max)
+                    else:
+                        self.e_rho_bins[e_name] = selector_gamma / selector_gamma_zero
+                    self.e_drho_bins[e_name] = np.full(selector_w_max, np.nan)
+                    self.e_drho_bins[e_name][0] = 0.0
+                else:
+                    selector_gamma_zero = 0.0
+                    self.e_rho_bins[e_name] = np.array([])
+                    self.e_drho_bins[e_name] = np.array([])
+
+                if needs_window and np.abs(selector_gamma_zero) < 10 * np.finfo(float).tiny:
+                    # A vanishing block variance leaves no normalized correlation
+                    # from which an automatic window could be selected.
+                    raise ValueError(f'Blocked fluctuations vanish for rho_bin={bin_size} in ensemble {e_name}.')
+
+                selector_rho = self.e_rho_bins[e_name]
+                rho = selector_rho[1:]
+                drho = self.e_drho_bins[e_name][1:]
+                selector_N = sum(np.count_nonzero(support) for support in blocked_support)
 
             n_bins = len(rho)
-            physical_windows = np.arange(n_bins + 1)
-            if bin_size > 1:
-                physical_windows *= bin_size
-            self.e_n_tauint[e_name] = np.cumsum(np.concatenate(([0.5], rho)))
-            # Make sure no entry of tauint is smaller than 0.5
-            self.e_n_tauint[e_name][self.e_n_tauint[e_name] <= 0.5] = 0.5 + np.finfo(np.float64).eps
-            # hep-lat/0306017 eq. (42), with physical window W = n * bin_size
-            self.e_n_dtauint[e_name] = self.e_n_tauint[e_name] * 2 * np.sqrt(np.abs(physical_windows + 0.5 - self.e_n_tauint[e_name]) / e_N)
-            self.e_n_dtauint[e_name][0] = 0.0
 
-            def _compute_drho(i, e_name=e_name, w_max=w_max, e_N=e_N, bin_size=bin_size, rho=rho, drho=drho):
-                if bin_size == 1:
-                    lag = i + 1
-                    tmp = (self.e_rho[e_name][lag + 1:w_max]
-                           + np.concatenate([self.e_rho[e_name][lag - 1:None if lag - (w_max - 1) // 2 <= 0 else (2 * lag - (2 * w_max) // 2):-1],
-                                             self.e_rho[e_name][1:max(1, w_max - 2 * lag)]])
-                           - 2 * self.e_rho[e_name][lag] * self.e_rho[e_name][1:w_max - lag])
-                    drho[i] = np.sqrt(np.sum(tmp ** 2) / e_N)
+            def _finalize_window(physical_window, tail=0.0, tail_error=None, e_name=e_name, e_N=e_N):
+                """Evaluate the unbinned Gamma-method estimator at a chosen window."""
+                self.e_tauint[e_name] = self.e_n_tauint[e_name][physical_window] * (1 + (2 * physical_window + 1) / e_N) / (1 + 1 / e_N) + tail
+                if tail_error is None:
+                    self.e_dtauint[e_name] = self.e_n_dtauint[e_name][physical_window]
                 else:
-                    first_lag = i * bin_size + 1
-                    lags = np.arange(first_lag, first_lag + bin_size)
-                    max_m = w_max - 1 - lags[-1]
-                    if max_m < 1:
-                        return
-                    m = np.arange(1, max_m + 1)
-                    # Propagate eq. (A.8) of arXiv:1009.5228 to
-                    # R_i = sum_t rho(t), keeping all covariance terms.
-                    kernel = np.zeros(max_m)
-                    rho_m = self.e_rho[e_name][m]
-                    for lag in lags:
-                        kernel += (self.e_rho[e_name][m + lag]
-                                   + self.e_rho[e_name][np.abs(m - lag)]
-                                   - 2 * rho_m * self.e_rho[e_name][lag])
-                    drho[i] = np.sqrt(np.sum(kernel ** 2) / e_N)
+                    self.e_dtauint[e_name] = np.sqrt(self.e_n_dtauint[e_name][physical_window] ** 2 + tail_error ** 2)
+                self.e_dvalue[e_name] = np.sqrt(2 * self.e_tauint[e_name] * e_gamma[e_name][0] * (1 + 1 / e_N) / e_N)
+                self.e_ddvalue[e_name] = self.e_dvalue[e_name] * np.sqrt((physical_window + 0.5) / e_N)
+                self.e_windowsize[e_name] = physical_window
 
-            if self.tau_exp[e_name] > 0:
+            if fixed_window is not None:
+                physical_window = fixed_window
+                if self.tau_exp[e_name] > 0:
+                    _compute_drho(self.e_rho[e_name], self.e_drho[e_name][1:], physical_window, e_N)
+                    tail = self.tau_exp[e_name] * np.abs(self.e_rho[e_name][physical_window + 1])
+                    tail_error = self.tau_exp[e_name] * self.e_drho[e_name][physical_window + 1]
+                    _finalize_window(physical_window, tail, tail_error)
+                elif physical_window == 0:
+                    self.e_tauint[e_name] = 0.5
+                    self.e_dtauint[e_name] = 0.0
+                    self.e_dvalue[e_name] = np.sqrt(e_gamma[e_name][0] / (e_N - 1))
+                    self.e_ddvalue[e_name] = self.e_dvalue[e_name] * np.sqrt(0.5 / e_N)
+                    self.e_windowsize[e_name] = 0
+                else:
+                    _compute_drho(self.e_rho[e_name], self.e_drho[e_name][1:], physical_window - 1, e_N)
+                    _finalize_window(physical_window)
+            elif self.tau_exp[e_name] > 0:
                 # Critical slowing down analysis
-                tail_search_end = (n_bins + 1) // 2
-                if tail_search_end <= 1:
-                    if bin_size > 1:
-                        raise ValueError(f'Need at least three complete autocorrelation bins for tau_exp error analysis with rho_bin={bin_size}.')
-                    raise ValueError("Need at least 8 samples for tau_exp error analysis")
-                _compute_drho(0)
+                _compute_drho(selector_rho, drho, 0, selector_N)
                 for n in range(1, tail_search_end):
-                    _compute_drho(n)
+                    _compute_drho(selector_rho, drho, n, selector_N)
                     # n bins are included: rho[n - 1] is the last included
                     # bin, while rho[n] is the first omitted bin used for the tail.
                     if (rho[n - 1] - self.N_sigma[e_name] * drho[n - 1]) < 0 or n >= tail_search_end - 2:
-                        physical_window = physical_windows[n]
-                        if bin_size == 1:
-                            tail_factor = self.tau_exp[e_name]
-                        else:
-                            # Convert the next-bin sum to rho(W + 1) for a
-                            # discrete exponential before applying the usual tail.
-                            tail_factor = self.tau_exp[e_name] * np.expm1(-1 / self.tau_exp[e_name]) / np.expm1(-bin_size / self.tau_exp[e_name])
+                        physical_window = int(n * bin_size)
+                        tail_factor = self.tau_exp[e_name]
                         tail = tail_factor * np.abs(rho[n])
-                        # Bias correction hep-lat/0306017 eq. (49) included
-                        self.e_tauint[e_name] = self.e_n_tauint[e_name][n] * (1 + (2 * physical_window + 1) / e_N) / (1 + 1 / e_N) + tail
-                        self.e_dtauint[e_name] = np.sqrt(self.e_n_dtauint[e_name][n] ** 2 + tail_factor ** 2 * drho[n] ** 2)
+                        _finalize_window(physical_window, tail, tail_factor * drho[n])
                         # The error d_tau_exp is neglected. Its missing contribution is
                         # (rho[n] * d(tail_factor)/d(tau_exp) * d_tau_exp) ** 2,
                         # which reduces to rho[n] ** 2 * d_tau_exp ** 2 for bin_size == 1.
                         # Covariances between the truncated sum and the tail are neglected.
-                        self.e_dvalue[e_name] = np.sqrt(2 * self.e_tauint[e_name] * e_gamma[e_name][0] * (1 + 1 / e_N) / e_N)
-                        self.e_ddvalue[e_name] = self.e_dvalue[e_name] * np.sqrt((physical_window + 0.5) / e_N)
-                        self.e_windowsize[e_name] = physical_window
                         break
             else:
                 if self.S[e_name] == 0.0:
@@ -421,32 +554,23 @@ class Obs:
                     self.e_windowsize[e_name] = 0
                 else:
                     # Standard automatic windowing procedure
-                    window_tauint = self.e_n_tauint[e_name][1:]
-                    window_lags = physical_windows[1:]
-                    window_N = e_N
-                    if bin_size > 1:
-                        _compute_drho(0)
-                        if n_bins > 1 and rho[0] > drho[0]:
-                            # Normalize the block envelope for window selection only.
-                            # For rho(t) = q**t, rho[k] / rho[0] = q**(k*b),
-                            # so the original criterion applies in block units.
-                            window_tauint = 0.5 + np.cumsum(rho[1:] / rho[0])
-                            window_tauint[window_tauint <= 0.5] = 0.5 + np.finfo(np.float64).eps
-                            window_lags = np.arange(1, n_bins)
-                            window_N /= bin_size
-                        # A noise-sized first block cannot safely normalize the
-                        # envelope; the initialized physical-window inputs are kept.
+                    if bin_size == 1:
+                        window_tauint = self.e_n_tauint[e_name][1:]
+                    else:
+                        window_tauint = np.cumsum(np.concatenate(([0.5], rho)))[1:]
+                        window_tauint[window_tauint <= 0.5] = 0.5 + np.finfo(np.float64).eps
+                    window_lags = np.arange(1, n_bins + 1)
                     tau = self.S[e_name] / np.log((2 * window_tauint + 1) / (2 * window_tauint - 1))
-                    g_w = np.exp(-window_lags / tau) - tau / np.sqrt(window_lags * window_N)
+                    g_w = np.exp(-window_lags / tau) - tau / np.sqrt(window_lags * selector_N)
                     for n in range(1, n_bins + 1):
                         if n >= n_bins or g_w[n - 1] < 0:
-                            _compute_drho(n - 1)
-                            physical_window = physical_windows[n]
-                            self.e_tauint[e_name] = self.e_n_tauint[e_name][n] * (1 + (2 * physical_window + 1) / e_N) / (1 + 1 / e_N)  # Bias correction hep-lat/0306017 eq. (49)
-                            self.e_dtauint[e_name] = self.e_n_dtauint[e_name][n]
-                            self.e_dvalue[e_name] = np.sqrt(2 * self.e_tauint[e_name] * e_gamma[e_name][0] * (1 + 1 / e_N) / e_N)
-                            self.e_ddvalue[e_name] = self.e_dvalue[e_name] * np.sqrt((physical_window + 0.5) / e_N)
-                            self.e_windowsize[e_name] = physical_window
+                            _compute_drho(selector_rho, drho, n - 1, selector_N)
+                            physical_window = int(n * bin_size)
+                            if bin_size > 1:
+                                # Blocking is used only to select the window. Compute the
+                                # usual raw autocorrelation uncertainty at that window.
+                                _compute_drho(self.e_rho[e_name], self.e_drho[e_name][1:], physical_window - 1, e_N)
+                            _finalize_window(physical_window)
                             break
 
             self._dvalue += self.e_dvalue[e_name] ** 2
@@ -531,7 +655,12 @@ class Obs:
                 tau_string += f" in units of {gap} config"
                 if gap > 1:
                     tau_string += "s"
-                if self.tau_exp[e_name] > 0:
+                if e_name in self.window:
+                    fixed = f'W={self.e_windowsize[e_name]}'
+                    if self.tau_exp[e_name] > 0:
+                        fixed += f', \N{GREEK SMALL LETTER TAU}_exp={self.tau_exp[e_name]:3.2f}'
+                    tau_string = f"{tau_string: <45}" + f'\t({fixed})'
+                elif self.tau_exp[e_name] > 0:
                     tau_string = f"{tau_string: <45}" + f'\t(\N{GREEK SMALL LETTER TAU}_exp={self.tau_exp[e_name]:3.2f}, N_\N{GREEK SMALL LETTER SIGMA}={self.N_sigma[e_name]:g})'
                 else:
                     tau_string = f"{tau_string: <45}" + f'\t(S={self.S[e_name]:3.2f})'
@@ -623,32 +752,26 @@ class Obs:
             plt.xlabel(r'$W$')
             plt.ylabel(r'$\tau_\mathrm{int}$')
             length = len(self.e_n_tauint[e_name])
-            window_lags = self.rho_bin[e_name] * np.arange(length)
             if self.tau_exp[e_name] > 0:
-                if self.rho_bin[e_name] == 1:
-                    base = self.e_n_tauint[e_name][self.e_windowsize[e_name]]
-                    x_help = np.arange(2 * self.tau_exp[e_name])
-                    y_help = (x_help + 1) * np.abs(self.e_rho[e_name][self.e_windowsize[e_name] + 1]) * (1 - x_help / (2 * (2 * self.tau_exp[e_name] - 1))) + base
-                    x_arr = np.arange(self.e_windowsize[e_name] + 1, self.e_windowsize[e_name] + 1 + 2 * self.tau_exp[e_name])
-                    plt.plot(x_arr, y_help, 'C' + str(e), linewidth=1, ls='--', marker=',')
-                else:
-                    window_index = self.e_windowsize[e_name] // self.rho_bin[e_name]
-                    base = self.e_n_tauint[e_name][window_index]
-                    plt.plot([self.e_windowsize[e_name], self.e_windowsize[e_name] + 2 * self.tau_exp[e_name]], [base, self.e_tauint[e_name]],
-                             'C' + str(e), linewidth=1, ls='--', marker=',')
+                base = self.e_n_tauint[e_name][self.e_windowsize[e_name]]
+                x_help = np.arange(2 * self.tau_exp[e_name])
+                y_help = (x_help + 1) * np.abs(self.e_rho[e_name][self.e_windowsize[e_name] + 1]) * (1 - x_help / (2 * (2 * self.tau_exp[e_name] - 1))) + base
+                x_arr = np.arange(self.e_windowsize[e_name] + 1, self.e_windowsize[e_name] + 1 + 2 * self.tau_exp[e_name])
+                plt.plot(x_arr, y_help, 'C' + str(e), linewidth=1, ls='--', marker=',')
                 plt.errorbar([self.e_windowsize[e_name] + 2 * self.tau_exp[e_name]], [self.e_tauint[e_name]],
                              yerr=[self.e_dtauint[e_name]], fmt='C' + str(e), linewidth=1, capsize=2, marker='o', mfc=plt.rcParams['axes.facecolor'])
                 xmax = self.e_windowsize[e_name] + 2 * self.tau_exp[e_name] + 1.5
                 label = e_name + r', $\tau_\mathrm{exp}$=' + str(np.around(self.tau_exp[e_name], decimals=2))
+                if e_name in self.window:
+                    label += ', W=' + str(self.e_windowsize[e_name])
             else:
-                label = e_name + ', S=' + str(np.around(self.S[e_name], decimals=2))
+                if e_name in self.window:
+                    label = e_name + ', W=' + str(self.e_windowsize[e_name])
+                else:
+                    label = e_name + ', S=' + str(np.around(self.S[e_name], decimals=2))
                 xmax = max(10.5, 2 * self.e_windowsize[e_name] - 0.5)
 
-            if self.rho_bin[e_name] == 1:
-                plt.errorbar(np.arange(length)[:int(xmax) + 1], self.e_n_tauint[e_name][:int(xmax) + 1], yerr=self.e_n_dtauint[e_name][:int(xmax) + 1], linewidth=1, capsize=2, label=label)
-            else:
-                plot_range = window_lags <= xmax
-                plt.errorbar(window_lags[plot_range], self.e_n_tauint[e_name][plot_range], yerr=self.e_n_dtauint[e_name][plot_range], linewidth=1, capsize=2, label=label)
+            plt.errorbar(np.arange(length)[:int(xmax) + 1], self.e_n_tauint[e_name][:int(xmax) + 1], yerr=self.e_n_dtauint[e_name][:int(xmax) + 1], linewidth=1, capsize=2, label=label)
             plt.axvline(x=self.e_windowsize[e_name], color='C' + str(e), alpha=0.5, marker=',', ls='--')
             plt.legend()
             plt.xlim(-0.5, xmax)
@@ -662,7 +785,8 @@ class Obs:
         """Plot the autocorrelation analysis for each ensemble.
 
         Shows the normalized autocorrelation function for ``rho_bin == 1``
-        and the summed autocorrelation blocks for ``rho_bin > 1``.
+        and the autocorrelation of the block-sum history used for window
+        selection for ``rho_bin > 1``.
 
         Parameters
         ----------
@@ -675,8 +799,8 @@ class Obs:
             fig = plt.figure()
             plt.xlabel('W')
             if self.rho_bin[e_name] > 1:
-                plt.ylabel(r'$R_k = \sum_{t \in B_k} \rho(t)$')
-                x_values = self.rho_bin[e_name] * np.arange(1, len(self.e_rho_bins[e_name]) + 1)
+                plt.ylabel(r'$\rho_\mathrm{block}$')
+                x_values = self.rho_bin[e_name] * np.arange(len(self.e_rho_bins[e_name]))
                 rho_values = self.e_rho_bins[e_name]
                 drho_values = self.e_drho_bins[e_name]
             else:
@@ -687,18 +811,20 @@ class Obs:
             plt.errorbar(x_values, rho_values, yerr=drho_values, linewidth=1, capsize=2)
             plt.axvline(x=self.e_windowsize[e_name], color='r', alpha=0.25, ls='--', marker=',')
             if self.tau_exp[e_name] > 0:
-                if self.rho_bin[e_name] == 1:
-                    next_rho = self.e_rho[e_name][self.e_windowsize[e_name] + 1]
-                else:
-                    window_index = self.e_windowsize[e_name] // self.rho_bin[e_name]
-                    next_rho = self.e_rho_bins[e_name][window_index]
-                tail_start = self.e_windowsize[e_name] + self.rho_bin[e_name]
+                next_rho = self.e_rho[e_name][self.e_windowsize[e_name] + 1]
+                tail_start = self.e_windowsize[e_name] + 1
                 plt.plot([tail_start, tail_start + 2 * self.tau_exp[e_name]], [next_rho, 0], 'k-', lw=1)
                 xmax = tail_start + 2 * self.tau_exp[e_name] + 0.5
-                plt.title('Rho ' + e_name + r', tau\_exp=' + str(np.around(self.tau_exp[e_name], decimals=2)))
+                title = 'Rho ' + e_name + r', tau\_exp=' + str(np.around(self.tau_exp[e_name], decimals=2))
+                if e_name in self.window:
+                    title += ', W=' + str(self.e_windowsize[e_name])
+                plt.title(title)
             else:
                 xmax = max(10.5, 2 * self.e_windowsize[e_name] - 0.5)
-                plt.title('Rho ' + e_name + ', S=' + str(np.around(self.S[e_name], decimals=2)))
+                if e_name in self.window:
+                    plt.title('Rho ' + e_name + ', W=' + str(self.e_windowsize[e_name]))
+                else:
+                    plt.title('Rho ' + e_name + ', S=' + str(np.around(self.S[e_name], decimals=2)))
             plt.plot([-0.5, xmax], [0, 0], 'k--', lw=1)
             plt.xlim(-0.5, xmax)
             plt.draw()
