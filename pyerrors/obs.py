@@ -257,11 +257,12 @@ class Obs:
             blocks are discarded. Blocking is not supported together with an
             exponential-tail analysis.
         window : int or dict
-            fixed summation window in raw lag units. A dictionary can specify
-            different windows for individual ensembles; omitted ensembles use
-            automatic window selection. A fixed window bypasses selection by S
-            and can be combined with an exponential tail, but not with
-            an explicitly passed rho_bin > 1.
+            fixed summation window as an index into the unbinned autocorrelation.
+            One unit corresponds to the minimum configuration spacing of the
+            ensemble. A dictionary can specify different windows for individual
+            ensembles; omitted ensembles use automatic window selection. A fixed
+            window bypasses selection by S and can be combined with an exponential
+            tail, but not with an explicitly passed rho_bin > 1.
         fft : bool
             determines whether the fft algorithm is used for the computation
             of the autocorrelation function (default True)
@@ -530,7 +531,11 @@ class Obs:
                     self.e_ddvalue[e_name] = self.e_dvalue[e_name] * np.sqrt(0.5 / e_N)
                     self.e_windowsize[e_name] = 0
                 else:
-                    _compute_drho(self.e_rho[e_name], self.e_drho[e_name][1:], physical_window - 1, e_N)
+                    if physical_window == w_max - 1:
+                        # No covariance-kernel terms remain at the last available lag.
+                        self.e_drho[e_name][physical_window] = np.nan
+                    else:
+                        _compute_drho(self.e_rho[e_name], self.e_drho[e_name][1:], physical_window - 1, e_N)
                     _finalize_window(physical_window)
             elif self.tau_exp[e_name] > 0:
                 # Critical slowing down analysis

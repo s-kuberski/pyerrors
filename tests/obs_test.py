@@ -444,6 +444,15 @@ def test_gamma_method_fixed_window_validation():
         obs.gamma_method(window=10, tau_exp=10)
 
 
+def test_gamma_method_fixed_window_last_lag_drho():
+    obs = pe.Obs([np.arange(40, dtype=float)], ['ens'])
+    obs.gamma_method(window=19)
+
+    assert obs.e_windowsize['ens'] == 19
+    assert np.isnan(obs.e_drho['ens'][19])
+    assert np.isfinite(obs.dvalue)
+
+
 def test_gamma_method_binned_autocorrelation_selector():
     rng = np.random.default_rng(7)
     data = np.empty(4000)
