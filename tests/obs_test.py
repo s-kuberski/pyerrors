@@ -333,6 +333,17 @@ def test_gamma_method_rho_bin_one_is_default():
             assert np.isclose(getattr(default, attribute)['ens'], expected_value, rtol=1e-12, atol=1e-15)
 
 
+@pytest.mark.parametrize(('rho_bin_global', 'rho_bin_dict'), [(4, {}), (1, {'ens': 4})])
+def test_pseudo_obs_ignores_rho_bin_defaults(monkeypatch, rho_bin_global, rho_bin_dict):
+    monkeypatch.setattr(pe.Obs, 'rho_bin_global', rho_bin_global)
+    monkeypatch.setattr(pe.Obs, 'rho_bin_dict', rho_bin_dict)
+
+    obs = pe.pseudo_Obs(1.0, 0.1, 'ens')
+
+    assert obs.rho_bin['ens'] == 1
+    assert abs(obs.dvalue - 0.1) < 1e-11
+
+
 def test_gamma_method_fixed_window():
     rng = np.random.default_rng(12)
     data = rng.normal(size=4000)
@@ -595,6 +606,27 @@ def test_gamma_method_binned_autocorrelation_replica_and_incomplete_blocks():
     direct.gamma_method(rho_bin=rho_bin, fft=False)
     assert np.allclose(direct.e_rho_bins['ens'], obs.e_rho_bins['ens'])
     assert direct.e_windowsize['ens'] == obs.e_windowsize['ens']
+
+
+def test_gamma_method_binned_autocorrelation_ignores_single_block_replicas():
+    rho_bin = 4
+    rng = np.random.default_rng(16)
+    noise = rng.normal(size=4000)
+    data = np.empty_like(noise)
+    data[0] = noise[0]
+    for i in range(1, len(data)):
+        data[i] = 0.8 * data[i - 1] + 0.6 * noise[i]
+
+    reference = pe.Obs([data], ['ens|r0'])
+    reference.gamma_method(rho_bin=rho_bin)
+
+    short_replica = [rng.normal(size=rho_bin + 1) for _ in range(20)]
+    names = ['ens|r0', *[f'ens|r{i}' for i in range(1, len(short_replica) + 1)]]
+    obs = pe.Obs([data, *short_replica], names)
+    obs.gamma_method(rho_bin=rho_bin)
+
+    assert np.allclose(obs.e_rho_bins['ens'], reference.e_rho_bins['ens'])
+    assert obs.e_windowsize['ens'] == reference.e_windowsize['ens']
 
 
 def test_gamma_method_binned_constant_observable():

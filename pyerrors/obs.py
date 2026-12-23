@@ -459,6 +459,10 @@ class Obs:
                     if n_blocks:
                         block_sums = expanded[:n_blocks * bin_size].reshape(n_blocks, bin_size).sum(axis=1)
                         block_mask = support[:n_blocks * bin_size].reshape(n_blocks, bin_size).any(axis=1)
+                        # A single occupied block is centered to zero and contains no
+                        # information about block-level autocorrelations.
+                        if np.count_nonzero(block_mask) < 2:
+                            continue
                         block_sums[block_mask] -= np.mean(block_sums[block_mask])
                         blocked_deltas.append(block_sums)
                         blocked_support.append(block_mask.astype(float))
